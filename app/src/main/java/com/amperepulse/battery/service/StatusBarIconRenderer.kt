@@ -47,8 +47,12 @@ object StatusBarIconRenderer {
     }
 
     fun createChargingCurrentIcon(currentMa: Double): IconCompat {
-        val (topText, bottomText) = formatChargingAmpsParts(currentMa)
-        return IconCompat.createWithBitmap(renderTwoLineBitmap(topText, bottomText))
+        val numberText = formatChargingAmpsNumber(currentMa)
+        return IconCompat.createWithBitmap(renderSingleLineBitmap(numberText))
+    }
+
+    fun formatChargingAmpsNumber(currentMa: Double): String {
+        return formatChargingAmpsParts(currentMa).first
     }
 
     fun formatCompactSpeedLine(
@@ -108,6 +112,47 @@ object StatusBarIconRenderer {
         return text to "A"
     }
 
+    private fun renderSingleLineBitmap(text: String): Bitmap {
+        val bitmap = Bitmap.createBitmap(ICON_SIZE_PX, ICON_SIZE_PX, Bitmap.Config.ARGB_8888).apply {
+            density = DisplayMetrics.DENSITY_XXXHIGH
+        }
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.TRANSPARENT)
+
+        val maxTextWidth = ICON_SIZE_PX - 4f
+        val heavyTypeface = createHeavyTypeface()
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textAlign = Paint.Align.CENTER
+            typeface = heavyTypeface
+            style = Paint.Style.FILL_AND_STROKE
+            strokeWidth = 2.6f
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+            textSize = fitTextSize(this, text, initialSize = 84f, minSize = 28f, maxWidth = maxTextWidth)
+        }
+
+        val bounds = Rect()
+        paint.getTextBounds(text, 0, text.length, bounds)
+        val centerX = ICON_SIZE_PX / 2f
+        val centerY = ICON_SIZE_PX / 2f
+        val baseline = centerY - (bounds.top + bounds.bottom) / 2f
+
+        canvas.drawText(text, centerX, baseline, paint)
+        return bitmap
+    }
+
+    private fun createHeavyTypeface(): Typeface {
+        val baseCondensed = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            ?: Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            Typeface.create(baseCondensed, 800, false)
+        } else {
+            baseCondensed
+        }
+    }
+
     private fun renderTwoLineBitmap(
         topText: String,
         bottomText: String,
@@ -124,13 +169,7 @@ object StatusBarIconRenderer {
         canvas.drawColor(Color.TRANSPARENT)
 
         val maxTextWidth = ICON_SIZE_PX - 6f
-        val baseCondensed = Typeface.create("sans-serif-condensed", Typeface.BOLD)
-            ?: Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        val heavyTypeface = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            Typeface.create(baseCondensed, 800, false)
-        } else {
-            baseCondensed
-        }
+        val heavyTypeface = createHeavyTypeface()
 
         val topPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE

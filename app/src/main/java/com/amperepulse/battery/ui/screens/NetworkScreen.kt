@@ -78,6 +78,7 @@ fun NetworkScreen(
     onOpenChannelSettings: (String) -> Unit,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onRefreshUsageStats: () -> Unit,
+    onClearTodayNetworkUsage: () -> Unit,
     onClearNetworkHistory: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -107,16 +108,24 @@ fun NetworkScreen(
         AlertDialog(
             onDismissRequest = { showClearConfirm = false },
             containerColor = PulseColors.SurfaceCard,
-            title = { Text("Xóa thống kê mạng cục bộ?", color = PulseColors.TextPrimary) },
+            title = { Text("Đặt lại thống kê mạng?", color = PulseColors.TextPrimary) },
             text = {
                 Text(
-                    "Thao tác này sẽ xóa bộ đếm lưu lượng đã lưu trong ứng dụng.",
+                    "Bạn có thể đặt lại riêng bộ đếm Hôm nay về 0 MB hoặc xóa toàn bộ thống kê đã lưu.",
                     color = PulseColors.TextSecondary
                 )
             },
             dismissButton = {
-                TextButton(onClick = { showClearConfirm = false }) {
-                    Text("Hủy", color = PulseColors.TextSecondary)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { showClearConfirm = false }) {
+                        Text("Hủy", color = PulseColors.TextSecondary)
+                    }
+                    TextButton(onClick = {
+                        showClearConfirm = false
+                        onClearTodayNetworkUsage()
+                    }) {
+                        Text("Đặt lại hôm nay", color = PulseColors.InfoBlue)
+                    }
                 }
             },
             confirmButton = {
@@ -124,7 +133,7 @@ fun NetworkScreen(
                     showClearConfirm = false
                     onClearNetworkHistory()
                 }) {
-                    Text("Xóa", color = PulseColors.HealthBad)
+                    Text("Xóa tất cả", color = PulseColors.HealthBad)
                 }
             }
         )

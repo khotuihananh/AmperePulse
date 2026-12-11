@@ -144,5 +144,77 @@ class NetworkMathTest {
         assertEquals("5.0MB", StatusBarIconRenderer.formatCompactSpeedLine(5.0 * 1024.0 * 1024.0, NetworkSpeedUnit.BYTES_PER_SEC))
         assertEquals("12MB", StatusBarIconRenderer.formatCompactSpeedLine(12.4 * 1024.0 * 1024.0, NetworkSpeedUnit.BYTES_PER_SEC))
         assertEquals("2.5A", StatusBarIconRenderer.formatCompactAmpsLine(2500.0))
+        assertEquals("2.5", StatusBarIconRenderer.formatChargingAmpsNumber(2500.0))
+        assertEquals("0.7", StatusBarIconRenderer.formatChargingAmpsNumber(735.0))
+    }
+
+    @Test
+    fun `stepCounter ignores transient zero drop and boot-counter bounce`() {
+        val bootCounter = 48_290_000_000L
+        var state = NetworkMath.SanitizedCounterState()
+
+        // T=1s: healthy baseline at 48.29 GB cumulative since boot
+        val s1 = RawNetworkSnapshot(
+            wallTimeMs = 1_700_000_001_000L,
+            elapsedRealtimeMs = 10_000L,
+            totalRxBytes = bootCounter + 1_000_000L,
+            totalTxBytes = 200_000L,
+            mobileRxBytes = bootCounter,
+            mobileTxBytes = 100_000L,
+            connectionType = NetworkConnectionType.MOBILE,
+            networkLabel = "Di động"
+        )
+        val r1 = NetworkMath.stepCounter(state, s1)
+        state = r1.first
+        assertEquals(0L, r1.second.mobileDeltaBytes)
+
+        // T=2s: transient drop to 0 while switching Wi-Fi <-> Mobile
+        val s2 = s1.copy(
+            wallTimeMs = 1_700_000_002_000L,
+            elapsedRealtimeMs = 11_000L,
+            mobileRxBytes = 0L,
+            mobileTxBytes = 0L,
+            connectionType = NetworkConnectionType.WIFI,
+            networkLabel = "WiFi"
+        )
+        val r2 = NetworkMath.stepCounter(state, s2)
+        state = r2.first
+        assertEquals(0L, r2.second.mobileDeltaBytes)
+
+        // T=3s: mobile interface restores 48.29 GB + 50 KB real usage -> only 50 KB counted!
+        val s3 = s1.copy(
+            wallTimeMs = 1_700_000_003_000L,
+            elapsedRealtimeMs = 12_000L,
+            totalRxBytes = bootCounter + 1_050_000L,
+            mobileRxBytes = bootCounter + 50_000L,
+            connectionType = NetworkConnectionType.MOBILE,
+            networkLabel = "Di động"
+        )
+        val r3 = NetworkMath.stepCounter(state, s3)
+        assertEquals(50_000L, r3.second.mobileDeltaBytes)
+    }
+
+    @Test
+    fun `computeDelta rejects sudden jump from zero to multi-GB boot counter`() {
+        val prev = RawNetworkSnapshot(
+            wallTimeMs = 1_700_000_000_000L,
+            elapsedRealtimeMs = 1_000L,
+            totalRxBytes = 50_000_000_000L,
+            totalTxBytes = 1_000_000L,
+            mobileRxBytes = 0L,
+            mobileTxBytes = 0L,
+            connectionType = NetworkConnectionType.WIFI,
+            networkLabel = "WiFi"
+        )
+        val cur = prev.copy(
+            wallTimeMs = 1_700_000_060_000L,
+            elapsedRealtimeMs = 61_000L,
+            totalRxBytes = 50_000_100_000L,
+            mobileRxBytes = 48_290_000_000L,
+            connectionType = NetworkConnectionType.MOBILE,
+            networkLabel = "Di động"
+        )
+        val delta = NetworkMath.computeDelta(prev, cur)
+        assertEquals(0L, delta.mobileDeltaBytes)
     }
 }

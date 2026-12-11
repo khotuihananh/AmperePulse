@@ -49,7 +49,7 @@ class BatteryMonitorEngine(context: Context) {
     private var uiTickerJob: Job? = null
     private var serviceTickerJob: Job? = null
 
-    private var prevNetworkSnapshot: RawNetworkSnapshot? = null
+    private var networkCounterState = NetworkMath.SanitizedCounterState()
     private var localDailyUsage: MutableMap<String, DailyNetworkUsage> = LinkedHashMap()
     private var systemDailyCache: Map<String, DailyNetworkUsage> = emptyMap()
     private var lastSystemNetQueryMs: Long = 0L
@@ -309,8 +309,8 @@ class BatteryMonitorEngine(context: Context) {
         rawNet: RawNetworkSnapshot,
         hasUsageAccess: Boolean
     ): NetworkUiState {
-        val delta = NetworkMath.computeDelta(prevNetworkSnapshot, rawNet)
-        prevNetworkSnapshot = rawNet
+        val (nextCounterState, delta) = NetworkMath.stepCounter(networkCounterState, rawNet)
+        networkCounterState = nextCounterState
 
         val speedSample = NetworkSpeedSample(
             wallTimeMs = rawNet.wallTimeMs,
@@ -377,11 +377,33 @@ class BatteryMonitorEngine(context: Context) {
             val local = localDailyUsage[key]
             val sys = systemDailyCache[key]
             val dayStart = local?.dayStartMs ?: sys?.dayStartMs ?: todayStartMs
+            val mobileBytes = if (hasUsageAccess && sys != null) {
+                // If local counter previously recorded a TrafficStats spike far above OS NetworkStatsManager,
+                // trust the OS bucket and repair the cached local entry.
+                if (local != null && local.mobileBytes > sys.mobileBytes + 50_000_000L) {
+                    localDailyUsage[key] = local.copy(mobileBytes = sys.mobileBytes)
+                    sys.mobileBytes
+                } else {
+                    max(local?.mobileBytes ?: 0L, sys.mobileBytes)
+                }
+            } else {
+                local?.mobileBytes ?: 0L
+            }
+            val wifiBytes = if (hasUsageAccess && sys != null) {
+                if (local != null && local.wifiBytes > sys.wifiBytes + 50_000_000L) {
+                    localDailyUsage[key] = local.copy(wifiBytes = sys.wifiBytes)
+                    sys.wifiBytes
+                } else {
+                    max(local?.wifiBytes ?: 0L, sys.wifiBytes)
+                }
+            } else {
+                local?.wifiBytes ?: 0L
+            }
             DailyNetworkUsage(
                 dateKey = key,
                 dayStartMs = dayStart,
-                mobileBytes = max(local?.mobileBytes ?: 0L, sys?.mobileBytes ?: 0L),
-                wifiBytes = max(local?.wifiBytes ?: 0L, sys?.wifiBytes ?: 0L)
+                mobileBytes = mobileBytes,
+                wifiBytes = wifiBytes
             )
         }.sortedByDescending { it.dayStartMs }
 
@@ -566,6 +588,28 @@ class BatteryMonitorEngine(context: Context) {
                         chartHistory = prev.networkState.chartHistory,
                         nowWallTimeMs = nowWall,
                         hasUsageAccess = hasUsageAccess
+                    )
+                )
+            }
+        }
+    }
+
+    fun clearTodayNetworkUsage() {
+        scope.launch {
+            tickMutex.withLock {
+                val nowWall = System.currentTimeMillis()
+                val todayKey = NetworkMath.dateKeyFor(nowWall)
+                val todayStartMs = NetworkMath.dayStartMsFor(nowWall)
+                localDailyUsage[todayKey] = DailyNetworkUsage(todayKey, todayStartMs, 0L, 0L)
+                networkStorage.saveDailyUsage(localDailyUsage.values)
+                val prev = _uiState.value
+                _uiState.value = prev.copy(
+                    networkState = buildNetworkUiState(
+                        prevState = prev.networkState,
+                        latestSample = prev.networkState.latestSample,
+                        chartHistory = prev.networkState.chartHistory,
+                        nowWallTimeMs = nowWall,
+                        hasUsageAccess = networkReader.hasUsageAccessPermission()
                     )
                 )
             }

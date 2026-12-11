@@ -469,6 +469,7 @@ private fun AmperePulseRoot(
                         },
                         onUpdateSettings = { engine.updateSettings(it) },
                         onRefreshUsageStats = { engine.refreshNetworkUsageStats() },
+                        onClearTodayNetworkUsage = { engine.clearTodayNetworkUsage() },
                         onClearNetworkHistory = { engine.clearNetworkHistory() }
                     )
                     else -> HistorySettingsScreen(

@@ -9,6 +9,14 @@ import java.util.Locale
 
 object NetworkMath {
 
+    private const val MAX_PLAUSIBLE_TOTAL_BYTES_PER_SEC = 350_000_000.0 // 350 MB/s (~2.8 Gbps)
+    private const val MAX_PLAUSIBLE_MOBILE_BYTES_PER_SEC = 150_000_000.0 // 150 MB/s (~1.2 Gbps)
+    private const val ZERO_WAKE_JUMP_THRESHOLD_BYTES = 25_000_000L // 25 MB instant jump from literal 0
+    private const val BOOT_WAKE_JUMP_THRESHOLD_BYTES = 5_000_000L
+    private const val BOOT_WAKE_WINDOW_MS = 15_000L
+    private const val MOBILE_TOTAL_SLACK_BYTES = 262_144L
+    private const val LOWER_COUNTER_RESET_STREAK = 5
+
     data class SpeedDeltaResult(
         val downloadBytesPerSec: Double,
         val uploadBytesPerSec: Double,
@@ -16,9 +24,83 @@ object NetworkMath {
         val wifiDeltaBytes: Long
     )
 
+    data class SanitizedCounterState(
+        val snapshot: RawNetworkSnapshot? = null,
+        val totalRxLowerStreak: Int = 0,
+        val totalTxLowerStreak: Int = 0,
+        val mobileRxLowerStreak: Int = 0,
+        val mobileTxLowerStreak: Int = 0
+    )
+
+    /**
+     * Stateful step function for TrafficStats polling: preserves high-water baselines across
+     * transient 0 / -1 / lower-value glitches when switching Wi-Fi <-> Mobile, and computes
+     * sanitized deltas via [computeDelta].
+     */
+    fun stepCounter(
+        state: SanitizedCounterState,
+        current: RawNetworkSnapshot
+    ): Pair<SanitizedCounterState, SpeedDeltaResult> {
+        val prev = state.snapshot ?: return SanitizedCounterState(snapshot = current) to
+            SpeedDeltaResult(0.0, 0.0, 0L, 0L)
+
+        val delta = computeDelta(prev, current)
+
+        val (nextTotalRx, nextTotalRxStreak) = stabilizeChannel(
+            prev.totalRxBytes, current.totalRxBytes, state.totalRxLowerStreak
+        )
+        val (nextTotalTx, nextTotalTxStreak) = stabilizeChannel(
+            prev.totalTxBytes, current.totalTxBytes, state.totalTxLowerStreak
+        )
+        val (nextMobRx, nextMobRxStreak) = stabilizeChannel(
+            prev.mobileRxBytes, current.mobileRxBytes, state.mobileRxLowerStreak
+        )
+        val (nextMobTx, nextMobTxStreak) = stabilizeChannel(
+            prev.mobileTxBytes, current.mobileTxBytes, state.mobileTxLowerStreak
+        )
+
+        val nextSnapshot = current.copy(
+            totalRxBytes = nextTotalRx,
+            totalTxBytes = nextTotalTx,
+            mobileRxBytes = nextMobRx,
+            mobileTxBytes = nextMobTx
+        )
+        val nextState = SanitizedCounterState(
+            snapshot = nextSnapshot,
+            totalRxLowerStreak = nextTotalRxStreak,
+            totalTxLowerStreak = nextTotalTxStreak,
+            mobileRxLowerStreak = nextMobRxStreak,
+            mobileTxLowerStreak = nextMobTxStreak
+        )
+        return nextState to delta
+    }
+
+    private fun stabilizeChannel(prevRaw: Long, curRaw: Long, lowerStreak: Int): Pair<Long, Int> {
+        if (curRaw < 0L) {
+            return (if (prevRaw >= 0L) prevRaw else curRaw) to 0
+        }
+        if (prevRaw < 0L) {
+            return curRaw to 0
+        }
+        if (curRaw == 0L && prevRaw > 0L) {
+            // Never let a transient 0 reading wipe a multi-GB cumulative counter baseline.
+            return prevRaw to 0
+        }
+        if (curRaw < prevRaw) {
+            val streak = lowerStreak + 1
+            return if (streak >= LOWER_COUNTER_RESET_STREAK) {
+                curRaw to 0
+            } else {
+                prevRaw to streak
+            }
+        }
+        return curRaw to 0
+    }
+
     /**
      * Computes instantaneous download/upload speeds (bytes/sec) and daily byte increments
-     * between two consecutive TrafficStats snapshots.
+     * between two consecutive TrafficStats snapshots, guarding against interface resets,
+     * zero-drop bounces (0 -> cumulative boot counter), and impossible per-tick jumps.
      */
     fun computeDelta(
         previous: RawNetworkSnapshot?,
@@ -31,35 +113,50 @@ object NetworkMath {
         if (dtMs <= 0L) {
             return SpeedDeltaResult(0.0, 0.0, 0L, 0L)
         }
-
-        val prevTotalRx = previous.totalRxBytes.coerceAtLeast(0L)
-        val prevTotalTx = previous.totalTxBytes.coerceAtLeast(0L)
-        val curTotalRx = current.totalRxBytes.coerceAtLeast(0L)
-        val curTotalTx = current.totalTxBytes.coerceAtLeast(0L)
-
-        val prevMobRx = previous.mobileRxBytes.coerceAtLeast(0L)
-        val prevMobTx = previous.mobileTxBytes.coerceAtLeast(0L)
-        val curMobRx = current.mobileRxBytes.coerceAtLeast(0L)
-        val curMobTx = current.mobileTxBytes.coerceAtLeast(0L)
-
-        // Guard against counter resets or TrafficStats.UNSUPPORTED (-1)
-        val dTotalRx = if (current.totalRxBytes >= 0L && previous.totalRxBytes >= 0L && curTotalRx >= prevTotalRx) {
-            curTotalRx - prevTotalRx
-        } else 0L
-
-        val dTotalTx = if (current.totalTxBytes >= 0L && previous.totalTxBytes >= 0L && curTotalTx >= prevTotalTx) {
-            curTotalTx - prevTotalTx
-        } else 0L
-
-        val dMobRx = if (current.mobileRxBytes >= 0L && previous.mobileRxBytes >= 0L && curMobRx >= prevMobRx) {
-            curMobRx - prevMobRx
-        } else 0L
-
-        val dMobTx = if (current.mobileTxBytes >= 0L && previous.mobileTxBytes >= 0L && curMobTx >= prevMobTx) {
-            curMobTx - prevMobTx
-        } else 0L
-
         val seconds = dtMs / 1000.0
+
+        val dTotalRx = safeChannelDelta(
+            prevRaw = previous.totalRxBytes,
+            curRaw = current.totalRxBytes,
+            dtMs = dtMs,
+            seconds = seconds,
+            maxBytesPerSec = MAX_PLAUSIBLE_TOTAL_BYTES_PER_SEC
+        )
+        val dTotalTx = safeChannelDelta(
+            prevRaw = previous.totalTxBytes,
+            curRaw = current.totalTxBytes,
+            dtMs = dtMs,
+            seconds = seconds,
+            maxBytesPerSec = MAX_PLAUSIBLE_TOTAL_BYTES_PER_SEC
+        )
+
+        var dMobRx = safeChannelDelta(
+            prevRaw = previous.mobileRxBytes,
+            curRaw = current.mobileRxBytes,
+            dtMs = dtMs,
+            seconds = seconds,
+            maxBytesPerSec = MAX_PLAUSIBLE_MOBILE_BYTES_PER_SEC
+        )
+        var dMobTx = safeChannelDelta(
+            prevRaw = previous.mobileTxBytes,
+            curRaw = current.mobileTxBytes,
+            dtMs = dtMs,
+            seconds = seconds,
+            maxBytesPerSec = MAX_PLAUSIBLE_MOBILE_BYTES_PER_SEC
+        )
+
+        // Mobile traffic is a subset of total traffic; reject bogus mobile counter jumps when total did not move.
+        val totalValid = current.totalRxBytes >= 0L && previous.totalRxBytes >= 0L &&
+            current.totalTxBytes >= 0L && previous.totalTxBytes >= 0L
+        if (totalValid) {
+            if (dMobRx > dTotalRx + MOBILE_TOTAL_SLACK_BYTES) {
+                dMobRx = 0L
+            }
+            if (dMobTx > dTotalTx + MOBILE_TOTAL_SLACK_BYTES) {
+                dMobTx = 0L
+            }
+        }
+
         val downloadBps = dTotalRx / seconds
         val uploadBps = dTotalTx / seconds
 
@@ -79,6 +176,29 @@ object NetworkMath {
             mobileDeltaBytes = mobileDelta,
             wifiDeltaBytes = wifiDelta
         )
+    }
+
+    private fun safeChannelDelta(
+        prevRaw: Long,
+        curRaw: Long,
+        dtMs: Long,
+        seconds: Double,
+        maxBytesPerSec: Double
+    ): Long {
+        if (curRaw < 0L || prevRaw < 0L || curRaw < prevRaw) return 0L
+        val delta = curRaw - prevRaw
+        if (delta == 0L) return 0L
+        // Guard against interface waking up from 0 with an existing cumulative boot total (e.g. 48 GB).
+        if (prevRaw == 0L && (delta > ZERO_WAKE_JUMP_THRESHOLD_BYTES ||
+                (dtMs <= BOOT_WAKE_WINDOW_MS && delta > BOOT_WAKE_JUMP_THRESHOLD_BYTES))
+        ) {
+            return 0L
+        }
+        // Guard against impossible speeds caused by kernel counter bounce/wrap.
+        if (delta / seconds > maxBytesPerSec) {
+            return 0L
+        }
+        return delta
     }
 
     /**
