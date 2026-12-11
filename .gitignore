@@ -1,0 +1,28 @@
+# Gradle & Android build artifacts
+.gradle/
+.gradle.zip
+.kotlin/
+build/
+**/build/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+
+# Local machine configuration
+local.properties
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+captures/
+.navigation/
+output.json
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
